@@ -23,6 +23,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
 UA = "trending-repos-readme-bot"
 # (trending-page key, label, API fallback window in days, API fallback minimum stars)
+# Skip repos whose name or description matches these (adult content).
+BLOCK_WORDS = re.compile(
+    r"\b(adult|nsfw|porn\w*|hentai|xxx|sex\w*|erotic\w*|onlyfans|r18|jav|nude\w*|18\+)"
+    r"|成人|色情|黄色|里番|エロ|アダルト",
+    re.I,
+)
 PERIODS = [("daily", "Today", 3, 20), ("weekly", "This week", 7, 50), ("monthly", "This month", 30, 200)]
 
 
@@ -46,8 +52,24 @@ def to_int(text):
     return int(digits) if digits else 0
 
 
+def is_blocked(repo):
+    return bool(BLOCK_WORDS.search(f"{repo['name']} {repo['description']}"))
+
+
+def is_english(repo):
+    """True when at most 20% of the description's letters are non-Latin."""
+    letters = [c for c in repo["description"] if c.isalpha()]
+    if not letters:
+        return True
+    return sum(1 for c in letters if ord(c) > 0x24F) / len(letters) <= 0.2
+
+
+def keep(repos, limit):
+    return [r for r in repos if is_english(r) and not is_blocked(r)][:limit]
+
+
 def from_page(since, limit):
-    page = fetch(f"https://github.com/trending?since={since}")
+    page = fetch(f"https://github.com/trending?since={since}&spoken_language_code=en")
     repos = []
     for block in re.findall(r'<article class="Box-row">(.*?)</article>', page, re.S):
         m = re.search(r'<h2[^>]*>\s*<a[^>]*href="/([^"/]+/[^"/]+)"', block, re.S)
@@ -66,25 +88,23 @@ def from_page(since, limit):
             "stars": to_int(clean(stars.group(1))) if stars else 0,
             "gained": to_int(gained.group(1)) if gained else None,
         })
-        if len(repos) >= limit:
-            break
-    return repos
+    return keep(repos, limit)
 
 
 def from_api(days, min_stars, limit):
     since = (dt.date.today() - dt.timedelta(days=days)).isoformat()
     q = urllib.parse.urlencode({"q": f"created:>{since} stars:>={min_stars}", "sort": "stars",
-                                "order": "desc", "per_page": limit})
+                                "order": "desc", "per_page": min(100, limit * 3)})
     data = json.loads(fetch(f"https://api.github.com/search/repositories?{q}",
                             accept="application/vnd.github+json"))
-    return [{
+    return keep([{
         "name": r["full_name"],
         "url": r["html_url"],
         "description": (r.get("description") or "").strip(),
         "language": r.get("language") or "",
         "stars": r.get("stargazers_count", 0),
         "gained": None,
-    } for r in data.get("items", [])]
+    } for r in data.get("items", [])], limit)
 
 
 def collect(source, limit):
@@ -122,7 +142,8 @@ def render(results, used):
         "",
         "A daily updated list of the GitHub repositories everyone is starring right now: "
         "today, this week and this month. A GitHub Action rebuilds this page every day, "
-        "so it stays current without anyone editing it by hand.",
+        "so it stays current without anyone editing it by hand. The list shows English "
+        "repositories only and leaves out adult content.",
         "",
         f"**Last updated:** {now}  ",
         f"**Source:** {source}",
